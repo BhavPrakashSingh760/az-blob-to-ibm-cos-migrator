@@ -16,7 +16,7 @@ from .cos_destination import CosDestination
 from .engine import MigrationEngine
 from .errors import ConfigError, MigrationError, PreflightError
 from .logging_setup import register_secrets, setup_logging
-from .reports import build_summary, human, write_dry_run_reports, write_reports
+from .reports import build_summary, human, write_destination_listing, write_dry_run_reports, write_reports
 from .retry import Cancelled
 from .state import StateStore
 
@@ -35,6 +35,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     g.add_argument("--execute", action="store_true", help="Copy all blobs not yet migrated (resumes automatically)")
     g.add_argument("--retry-failed", action="store_true", help="Retry only blobs that previously failed")
     g.add_argument("--verify-only", action="store_true", help="Verify destination objects against source; upload nothing")
+    g.add_argument("--list-destination", action="store_true",
+                   help="List the objects in the IBM COS bucket (read-only; needs no Azure login or checkpoint)")
     p.add_argument("--overwrite", action="store_true",
                    help="Allow replacing existing destination objects that differ (overrides config)")
     p.add_argument("--workers", type=int, help="Override transfer.workers")
@@ -77,6 +79,32 @@ def _print_summary(summary: dict) -> None:
     print("===========================================================", file=sys.stderr)
 
 
+def _list_destination(cfg, args) -> int:
+    """Read-only: list what is in the COS bucket (under cos.key_prefix; narrowed only by --prefix)."""
+    folders = normalize_prefixes(args.prefix) if args.prefix else []
+    stop = threading.Event()
+    _install_signal_handlers(stop)
+    try:
+        dest = CosDestination(cfg.cos, cfg.transfer, stop)
+        dest.check_bucket()
+        objects = dest.list_objects(folders or None)
+    except PreflightError as exc:
+        print(f"\nPREFLIGHT FAILED: {exc}", file=sys.stderr)
+        return EXIT_PREFLIGHT
+    except Cancelled:
+        return EXIT_INTERRUPTED
+    paths = write_destination_listing(objects, cfg.cos.bucket, cfg.output.directory)
+    total = sum(o["size"] for o in objects)
+    scope = ", ".join(folders) if folders else "whole bucket"
+    print(f"\nBucket '{cfg.cos.bucket}' ({scope}): {len(objects)} object(s), {human(total)}", file=sys.stderr)
+    for o in objects[:50]:
+        print(f"  {o['size']:>14,}  {o['last_modified']}  {o['key']}", file=sys.stderr)
+    if len(objects) > 50:
+        print(f"  ... {len(objects) - 50} more; see the full list in the report", file=sys.stderr)
+    print(f"Reports: {paths['csv']} , {paths['json']}", file=sys.stderr)
+    return EXIT_OK
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     try:
@@ -96,6 +124,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     register_secrets([cfg.cos.api_key, cfg.cos.service_instance_id])
     log_path = setup_logging(cfg.output.directory, cfg.output.log_level)
+    if args.list_destination:
+        return _list_destination(cfg, args)
     mode = ("dry-run" if args.dry_run else "execute" if args.execute
             else "retry-failed" if args.retry_failed else "verify-only")
     log.info("Starting mode=%s overwrite=%s workers=%d folders=%s log=%s", mode, cfg.transfer.overwrite,

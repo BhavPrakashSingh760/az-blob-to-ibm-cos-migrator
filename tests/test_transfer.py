@@ -189,3 +189,29 @@ def test_resilient_reader_detects_early_eof():
                             backoff_max=0.002, stop=threading.Event())
     with pytest.raises(TransientError):
         r.read(10)
+
+
+def test_list_objects_paginates_and_applies_key_prefix():
+    import datetime
+
+    class ListS3:
+        def __init__(self):
+            self.calls = []
+
+        def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None, **kw):
+            self.calls.append((Prefix, ContinuationToken))
+            ts = datetime.datetime(2026, 11, 18, 9, 0, 0)
+            if ContinuationToken is None:
+                return {"Contents": [{"Key": Prefix + "b", "Size": 2, "ETag": '"e2"', "LastModified": ts}],
+                        "IsTruncated": True, "NextContinuationToken": "T1"}
+            return {"Contents": [{"Key": Prefix + "a", "Size": 1, "ETag": '"e1"', "LastModified": ts,
+                                  "StorageClass": "STANDARD"}], "IsTruncated": False}
+
+    f = ListS3()
+    d = mk_dest(f)
+    d.cfg.key_prefix = "root/"
+    objs = d.list_objects(["live/"])
+    assert [o["key"] for o in objs] == ["root/live/a", "root/live/b"]  # sorted, key_prefix + folder applied
+    assert [o["size"] for o in objs] == [1, 2]
+    assert objs[0]["etag"] == "e1" and objs[0]["last_modified"] == "2026-11-18T09:00:00Z"
+    assert f.calls == [("root/live/", None), ("root/live/", "T1")]

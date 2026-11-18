@@ -123,3 +123,20 @@ def write_dry_run_reports(items, discovery, out_dir: str) -> Dict[str, Path]:
         w.writeheader()
         w.writerows(rows)
     return p
+
+
+def write_destination_listing(objects: List[Dict], bucket: str, out_dir: str) -> Dict[str, Path]:
+    d = Path(out_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    total = sum(o["size"] for o in objects)
+    summary = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "mode": "list-destination",
+               "bucket": bucket, "total_objects": len(objects), "total_bytes": total,
+               "total_size_human": human(total)}
+    p = {"json": d / "destination_objects.json", "csv": d / "destination_objects.csv"}
+    p["json"].write_text(json.dumps({"summary": summary, "objects": objects}, indent=2), encoding="utf-8")
+    with open(p["csv"], "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=["key", "size", "last_modified", "etag", "storage_class"])
+        w.writeheader()
+        w.writerows(objects)
+    return p
+

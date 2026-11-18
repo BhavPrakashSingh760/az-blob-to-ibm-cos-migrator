@@ -33,6 +33,7 @@ python3 azure_to_ibm_cos.py --config config.yaml --dry-run        # 1. look, upl
 python3 azure_to_ibm_cos.py --config config.yaml --execute        # 2. copy (resumable)
 python3 azure_to_ibm_cos.py --config config.yaml --retry-failed   # 3. only if something failed
 python3 azure_to_ibm_cos.py --config config.yaml --verify-only    # 4. final integrity pass
+python3 azure_to_ibm_cos.py --config config.yaml --list-destination   # what is in the IBM bucket now
 ```
 
 Do a pilot on one small folder first. See the [runbook](#running-a-migration-runbook).
@@ -343,11 +344,12 @@ python3 azure_to_ibm_cos.py --config config.yaml --dry-run \
 | `--execute` | Copy everything not yet migrated (resumes automatically). |
 | `--retry-failed` | Retry only `failed`, `verify_failed` and `missing` blobs. |
 | `--verify-only` | Check destination objects against the source; uploads nothing. |
-| `--prefix FOLDER` | Limit to a folder (repeatable). Overrides `azure.prefixes`. |
+| `--list-destination` | List the objects in the COS bucket (key, size, last modified, ETag). Read-only; needs no Azure login and does not touch the checkpoint. See [Listing the destination](#listing-the-destination). |
+| `--prefix FOLDER` | Limit to a folder (repeatable). Overrides `azure.prefixes`. With `--list-destination` it narrows the listing to that folder. |
 | `--workers N` | Override `transfer.workers`. |
 | `--overwrite` | Override `transfer.overwrite` to `true` for this run. |
 
-Exactly one of the four mode flags is required. Every run starts with the same preflight: `az` installed, login
+Exactly one of the five mode flags is required. Every mode except `--list-destination` starts with the same preflight: `az` installed, login
 active, subscription matches, container readable, COS credentials valid, bucket exists and is accessible.
 
 **Exit codes:** `0` everything selected is done; `1` some blobs are not done (failed, verification failure,
@@ -503,6 +505,7 @@ Everything is written under `output.directory` (default `./migration_output`).
 | `blobs.csv` / `blobs.json` | Per blob: `blob_name`, `dest_key`, `source_size`, `destination_size`, `status`, `verification`, source and destination SHA-256, `duration_seconds`, `retry_count`, `bytes_transferred`, content type, last modified, source ETag, `error`. |
 | `failed_blobs.csv` | The `failed`, `verify_failed` and `missing` blobs, same columns. |
 | `dry_run.csv` / `dry_run.json` | Per blob action: `would_upload`, `already_migrated`, `exists_same_size_will_verify`, `exists_size_mismatch`. |
+| `destination_objects.csv` / `.json` | Output of `--list-destination`: `key`, `size`, `last_modified`, `etag`, `storage_class` per object, plus a summary (count, total bytes). |
 | `migration.log.jsonl` | Structured log, one JSON object per line. Each blob produces one event with `blob`, `dest_key`, `source_size`, `dest_size`, `status`, `verification`, `retry_count`, `duration_s`, `error`. |
 | `state.db` | SQLite checkpoint. Keep it if you want to resume. |
 
@@ -544,6 +547,25 @@ stateDiagram-v2
   recorded hash.
 * It updates statuses, so a mismatch shows up as `verify_failed` and is fixable with `--retry-failed`.
 * Blobs that have not been copied yet appear as `missing`. Run it after `--execute`, not before.
+
+### Listing the destination
+
+```bash
+python3 azure_to_ibm_cos.py --config config.yaml --list-destination                       # whole bucket
+python3 azure_to_ibm_cos.py --config config.yaml --list-destination --prefix live/wmio-prod-01-wmiodb01/2026/10
+```
+
+* Uses only `ListObjectsV2` (paginated), so it cannot change anything in the bucket or in Azure.
+* Lists everything under `cos.key_prefix`; `--prefix` narrows it to a folder. It ignores `azure.prefixes`, so it
+  shows what is really in the bucket, not what a config selection would copy.
+* Prints the first 50 objects and the total count and size, and writes the full list to
+  `destination_objects.csv` and `destination_objects.json` in `output.directory`.
+* It shows what exists, not whether it is correct. For integrity use `--verify-only`.
+* It needs only the COS credentials (`az login` is not required), so a teammate can run it with their own
+  read-only key. Give them an IBM IAM **Reader** or **Content Reader** role on the bucket instead of the Writer key
+  this tool uses for copying. The listing makes only `HeadBucket` and `ListObjectsV2` calls, which read-only roles
+  allow, but this has not been tested with a read-only key here; if the preflight message mentions the Writer role,
+  ignore that wording for this mode and check the key's role instead.
 
 ### Inspecting the checkpoint
 

@@ -152,6 +152,28 @@ class CosDestination:
             raise PreflightError(f"IBM COS bucket check failed: {type(exc).__name__}: {exc}") from exc
         log.info("IBM COS bucket '%s' accessible at %s", self.cfg.bucket, self.cfg.endpoint_url)
 
+    def list_objects(self, prefixes: Optional[List[str]] = None) -> List[Dict]:
+        """Read-only listing of the bucket (under key_prefix and any given folder prefixes).
+
+        Returns dicts with key, size, etag, last_modified, storage_class. Uses only ListObjectsV2.
+        """
+        found: Dict[str, Dict] = {}
+        for folder in (prefixes or [""]):
+            kwargs = {"Bucket": self.cfg.bucket, "Prefix": f"{self.cfg.key_prefix}{folder}"}
+            while True:
+                r = self._call(lambda: self._client.list_objects_v2(**kwargs), "list_objects")
+                for o in r.get("Contents", []):
+                    found[o["Key"]] = {
+                        "key": o["Key"], "size": int(o["Size"]), "etag": str(o.get("ETag", "")).strip('"'),
+                        "last_modified": o["LastModified"].strftime("%Y-%m-%dT%H:%M:%SZ")
+                        if hasattr(o.get("LastModified"), "strftime") else str(o.get("LastModified", "")),
+                        "storage_class": o.get("StorageClass", ""),
+                    }
+                if not r.get("IsTruncated"):
+                    break
+                kwargs["ContinuationToken"] = r["NextContinuationToken"]
+        return sorted(found.values(), key=lambda x: x["key"])
+
     # ---- object queries --------------------------------------------------
     def head(self, key: str) -> Optional[ObjectHead]:
         def _do():
