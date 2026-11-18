@@ -1,0 +1,44 @@
+# Azure Blob -> IBM COS migration. NO secrets belong in this file.
+
+azure:
+  subscription_id: "b4a548db-55e3-40bb-b7c7-381892cfd8a8"
+  resource_group: "rg-wmio-prod-01"
+  storage_account: "wmioprod01ltr"
+  container: "mysql-ltr"
+  # Folders to copy (relative to the container root). Empty / omitted = the WHOLE container.
+  #   "live/wmio-prod-01-wmiodb01/2026/10"   -> folder: everything under live/wmio-prod-01-wmiodb01/2026/10/
+  #   "historical/x_bic_*"                   -> trailing * = raw name prefix (partial names / single files)
+  # Can be overridden per run:  --prefix live/foo --prefix historical/bar
+  prefixes:
+    - "historicalnew/wmio-prod-01-wmiodb01-temp/2026/10/20261017"
+  # azure_ad            = az-login identity via AzureCliCredential (needs 'Storage Blob Data Reader' role)
+  # account_key_via_cli = fetch the account key at runtime with `az` (in memory only, never stored/logged)
+  auth_mode: "account_key_via_cli"   # your identity currently lacks the data role; switch to azure_ad once granted
+
+cos:
+  # Pick the endpoint for your bucket's region/type from
+  # https://control.cloud-object-storage.cloud.ibm.com/v2/endpoints
+  # Use a *public* endpoint if the machine is outside IBM Cloud, *private/direct* if inside.
+  endpoint_url: "https://s3.us-south.cloud-object-storage.appdomain.cloud"   # verified: bucket lives in us-south
+  bucket: "case-2026-09-09-4197"
+  key_prefix: ""             # optional prefix prepended to every destination key
+
+  # Secrets are NOT stored in this file. They are read from the environment variables
+  # IBM_COS_API_KEY / IBM_COS_SERVICE_INSTANCE_ID if set, otherwise from these chmod-600 files
+  # (git-ignored; each file contains only the value):
+  api_key_file: ./.secrets/cos_api_key
+  service_instance_id_file: ./.secrets/cos_instance_id
+  # auth_endpoint: https://iam.cloud.ibm.com/identity/token
+
+transfer:
+  workers: 4                 # blobs copied in parallel
+  part_size_mb: 16           # multipart part size (>=5). Blobs <= this use a single PutObject
+  part_concurrency: 2        # parallel parts per large blob
+  max_retries: 5             # per request, exponential backoff with jitter
+  backoff_base_seconds: 1.0
+  backoff_max_seconds: 60.0
+  overwrite: false           # NEVER replace existing destination objects unless true
+
+output:
+  directory: "./migration_output"   # state.db, logs, CSV/JSON reports
+  log_level: "INFO"

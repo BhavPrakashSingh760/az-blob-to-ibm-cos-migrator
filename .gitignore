@@ -1,0 +1,10 @@
+migration_output/
+*.db
+*.db-wal
+*.db-shm
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+*.key
+.secrets/
