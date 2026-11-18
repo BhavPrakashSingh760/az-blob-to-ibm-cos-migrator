@@ -61,7 +61,23 @@ imported as `ibm_boto3`) and IBM IAM authentication.
 |---|---|
 | Azure (default, `auth_mode: azure_ad`) | `AzureCliCredential` reuses your `az login` session; needs the data-plane role **Storage Blob Data Reader**. |
 | Azure (fallback, `auth_mode: account_key_via_cli`) | The storage account key is fetched at runtime with `az storage account keys list`, held **in memory only** and registered with the log redactor. Broader access than the role; use only if you cannot get the role. |
-| IBM COS | IAM API key (exchanged for an OAuth token by the SDK) plus the COS service instance ID (CRN). The HMAC keys in a service credential are not used. |
+| IBM COS | IAM API key (exchanged for an OAuth token by the SDK) plus the COS service instance ID (CRN). The HMAC keys (`access_key_id` / `secret_access_key`) in a service credential are **not used**; see [IAM vs HMAC](#iam-vs-hmac). |
+
+#### IAM vs HMAC
+
+A COS service credential can contain an IAM `apikey` and, if it was created with HMAC enabled, an
+`cos_hmac_keys` block (`access_key_id` + `secret_access_key`). Both authenticate to the same S3-compatible API:
+
+| | IAM API key (used here) | HMAC keys (not used) |
+|---|---|---|
+| How requests are signed | OAuth bearer token obtained from IBM IAM; the SDK refreshes it automatically | AWS-style Signature V4 using the key pair |
+| Needs the instance CRN | Yes (`ibm_service_instance_id`) | No |
+| Long-running jobs | Token refresh handled by the SDK | Static keys, no token exchange |
+| Access control | IAM roles (the key here has **Writer**: list, read, write, abort multipart) | Same permissions as the credential's role |
+
+Only one is needed, so the code passes `ibm_api_key_id` and `ibm_service_instance_id`
+(`a2c/cos_destination.py`) and never reads HMAC values. They appear nowhere in the config, code or README. If you
+no longer need them, delete them (or the whole service credential) in the IBM Cloud console.
 
 ### What happens to each blob
 
@@ -109,6 +125,38 @@ flowchart TD
 
 > The SHA-256 cannot be stored in the COS object's metadata (metadata is fixed when an upload starts, before the
 > hash is known). It lives in `state.db` and the reports.
+
+### Where the data goes (nothing is written to disk)
+
+```
+Azure Blob --HTTPS--> RAM of the machine running the tool (one chunk / part at a time) --HTTPS--> IBM COS
+```
+
+* Blob bytes are never written to local disk: the code has no temp files and does not use the SDK's
+  `download_file` / `upload_file` helpers. The only local files are `state.db` (names, sizes, hashes, status), the
+  log and the reports; none contain blob content.
+* Azure is read in chunks that are hashed as they pass and collected into a buffer of `part_size_mb`; that buffer is
+  uploaded as one part and then freed. Blobs smaller than one part go in a single `PutObject` from memory.
+* The read-back used for verification is streamed and hashed, never stored.
+* Peak memory is about `workers x (part_concurrency + 1) x part_size_mb` (see [Memory](#memory)), regardless of
+  blob size. A 41 GiB blob does not need 41 GiB of RAM.
+* Both legs use HTTPS (TLS): the Azure Blob endpoint and the COS endpoint must be `https://`.
+* The data does **not** flow cloud-to-cloud. It crosses the network of the machine running the tool twice (down from
+  Azure, up to COS) plus once more for the read-back. Run the tool on a well-connected host.
+* Caveats outside the tool's control: the OS may page memory buffers to swap under memory pressure, and anyone with
+  root or debugger access to the host can read process memory. Credentials are held in memory (Azure key, in the
+  fallback mode) or in `.secrets/` with mode 600.
+
+### ETag, MD5 and SHA-256
+
+| Term | What it is | How it is used here |
+|---|---|---|
+| **ETag** | A version tag assigned by the storage service. On **Azure** it is an opaque ID that changes whenever the blob is modified (not a content hash). On **COS/S3** a single-part upload's ETag is the MD5 of the content, while a multipart ETag is `MD5(concatenated part MD5s)-<parts>`, which depends on the part size. | **Never compared between Azure and COS** and never used as proof of integrity. Azure's ETag pins every read (`If-Match`, see [Source consistency](#source-consistency)) and is stored as `a2c-source-etag` object metadata. COS's returned ETag is checked against the locally computed MD5. |
+| **MD5** | 128-bit hash. Not collision-resistant against an attacker, but fine for detecting accidental corruption, and natively supported by S3/COS. | Sent as `Content-MD5` on every part/object so COS rejects corrupted bytes immediately (only that part is retried). Also compared with Azure's `Content-MD5` when Azure has one. |
+| **SHA-256** | 256-bit cryptographic hash. Neither Azure nor COS stores it. | The end-to-end proof. It is computed while streaming from Azure, and again by streaming the object back from COS. The blob is `copied` only if the two are equal. |
+
+While streaming, one pass over each chunk updates a running SHA-256 and a running MD5, so hashing adds only a few
+bytes of state and no extra reads of the source.
 
 ### Source consistency
 
@@ -242,8 +290,15 @@ For the regional `us-south` bucket used here:
 | direct | `https://s3.direct.us-south.cloud-object-storage.appdomain.cloud` |
 
 The endpoint must match the bucket's location. This bucket answered on the `us-south` endpoint and returned
-HTTP 404 on the `us` cross-region endpoint. If preflight says the bucket does not exist, check the region first
-(IBM Cloud console > bucket > **Configuration**).
+HTTP 404 on the `us`, `eu-de`, `eu`, `jp-tok`, `au-syd`, `ap` and `syd.ap` endpoints. If preflight says the bucket
+does not exist, check the region first (IBM Cloud console > bucket > **Configuration**).
+
+> **Open question for this project:** the bucket was expected to be in Australia, but it only resolves on
+> `us-south`. Either it really is a `us-south` bucket, or a bucket with the same name exists in another account, or
+> a different bucket was intended (the instance also has `australia-backup` and `ap-case-*` buckets). Confirm this
+> before a large copy. If you switch bucket or region, use a new `output.directory`, or expect the affected blobs
+> to be re-queued. The Azure and COS regions are independent: the data streams through the machine running the
+> tool, so choose the host for network quality, not to match either region.
 
 ### Secrets
 
@@ -327,6 +382,32 @@ missing or still pending); `2` configuration error; `3` preflight failed; `130` 
    fix the cause, then `--retry-failed`.
 7. **Final check:** `--verify-only`, then read `summary.csv`: every selected blob should be `copied` or `skipped`
    and completion should be 100%.
+
+### Pilot result (recorded)
+
+First real run: `--execute` with
+`--prefix historicalnew/wmio-prod-01-wmiodb01-temp/2026/10/20261017`, from a WSL machine, Python 3.8, with
+`auth_mode: account_key_via_cli`, to bucket `case-2026-09-09-4197` on the `us-south` public endpoint.
+
+| Item | Result |
+|---|---|
+| Blobs selected | 25 (460.52 MiB) |
+| `copied` (uploaded and SHA-256 verified) | 25 |
+| `failed`, `verify_failed`, `missing`, `pending` | 0 |
+| Completion | 100% by blobs and by bytes |
+| Throughput | about 0.3 MiB/s up and 0.2 MiB/s down (see below) |
+
+The result is correct but the link was very slow, with round-trip times of 0.3 to 1.8 s and 30 to 40% TCP
+retransmits to the COS endpoint. At that speed the 44 GiB day folders and the 233 GiB container are impractical
+from that machine. Run the larger folders from a better-connected host before continuing.
+
+Container size for planning (537 block blobs, 232.69 GiB; five blobs are about 41 GiB each):
+
+| Folder | Blobs | Size |
+|---|---|---|
+| `live/wmio-prod-01-wmiodb01/2026/10` | 115 | 44.35 GiB |
+| `historical/wmio-prod-01-wmiodb01-temp/2026/10` | 118 | 50.65 GiB |
+| `historicalnew/wmio-prod-01-wmiodb01-temp/2026/10` | 304 | 137.69 GiB |
 
 **Cost awareness.** For the selected blobs the tool reads each source blob from Azure once, uploads it to COS, and
 reads the object back from COS once for verification. So the data volume crosses the network roughly three times.
@@ -426,7 +507,9 @@ Everything is written under `output.directory` (default `./migration_output`).
 | `state.db` | SQLite checkpoint. Keep it if you want to resume. |
 
 Reports are regenerated at the end of every non-dry run (also after an interruption). "Total migration duration"
-is the sum of all execute, retry and verify runs recorded in `state.db`. A dry run does not add to it.
+is the sum of all execute, retry and verify runs recorded in `state.db`, including the run that produced the
+report. A dry run does not add to it. (Reports written by older versions of the tool left the current run out, so
+the first run showed `0.0`; re-running any non-dry mode regenerates the reports with the correct total.)
 
 ### Statuses
 
@@ -506,8 +589,13 @@ python3 -c "import sqlite3;print(sqlite3.connect('migration_output/state.db').ex
 * The API key, instance CRN and Azure account key (fallback mode) never appear in the config, in reports or in
   log files. The redaction filter is applied to every log handler, and SDK wire-level logging is silenced.
 * `.secrets/`, `migration_output/` and `*.db` are in `.gitignore`.
-* Rotate the IBM API key and HMAC keys after the migration, and immediately if they were ever pasted into a chat,
-  ticket or shell history.
+* Rotate or delete the IBM API key and the HMAC keys (`access_key_id`, `secret_access_key`) after the migration, and
+  immediately if they were ever pasted into a chat, ticket or shell history. In the IBM Cloud console open the COS
+  instance, go to **Service credentials**, delete the credential or create a new one, then update
+  `.secrets/cos_api_key` and `.secrets/cos_instance_id`.
+* `config.yaml` holds real identifiers (subscription ID, storage account, bucket name). They are not secrets, but
+  before publishing the repository publicly, replace them with placeholders (for example commit a
+  `config.example.yaml` and git-ignore `config.yaml`).
 * Prefer `azure_ad` with the Reader role over the account-key fallback; the key grants far more than read access.
 * Use a dedicated service credential with the Writer role for this job rather than a personal or manager key.
 

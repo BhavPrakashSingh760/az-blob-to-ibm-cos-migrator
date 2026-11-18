@@ -106,6 +106,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     state = StateStore(cfg.state_db)
     source = dest = None
     run_id = None
+    run_finished = False
     reports_written = False
     started = time.monotonic()
     try:
@@ -145,6 +146,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 names = engine.pending_names()
             engine.run(names)
 
+        state.finish_run(run_id, time.monotonic() - started)  # before the summary so it includes this run
+        run_finished = True
         summary = build_summary(state, set(engine.all_names()), mode)
         paths = write_reports(state, cfg.output.directory, set(engine.all_names()), mode)
         reports_written = True
@@ -168,7 +171,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return EXIT_INCOMPLETE
     finally:
         if run_id is not None:
-            state.finish_run(run_id, time.monotonic() - started)
+            if not run_finished:
+                state.finish_run(run_id, time.monotonic() - started)
             if not reports_written:  # interrupted/errored run: still leave current reports on disk
                 try:
                     write_reports(state, cfg.output.directory, None, mode)
