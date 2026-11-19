@@ -215,3 +215,61 @@ def test_list_objects_paginates_and_applies_key_prefix():
     assert [o["size"] for o in objs] == [1, 2]
     assert objs[0]["etag"] == "e1" and objs[0]["last_modified"] == "2026-11-18T09:00:00Z"
     assert f.calls == [("root/live/", None), ("root/live/", "T1")]
+
+
+def _download_env(tmp_path, monkeypatch, objects, sha_override=None):
+    import hashlib as _h
+    from types import SimpleNamespace
+    from a2c import cli
+    from a2c.state import StateStore
+
+    class DL:
+        def __init__(self, *a, **k):
+            pass
+
+        def check_bucket(self):
+            pass
+
+        def list_objects(self, prefixes=None):
+            return sorted((dict(key=k, size=len(v), etag="", last_modified="", storage_class="")
+                           for k, v in objects.items() if any(k.startswith("p/" + x) for x in prefixes)),
+                          key=lambda o: o["key"])
+
+        def sha256_of_object(self, key, size, on_retry=None, sink=None):
+            data = objects[key]
+            if sink:
+                sink(data)
+            return sha_override or _h.sha256(data).hexdigest()
+
+    monkeypatch.setattr(cli, "CosDestination", DL)
+    cfg = SimpleNamespace(cos=SimpleNamespace(key_prefix="p/", bucket="b"), state_db=tmp_path / "s.db",
+                          transfer=SimpleNamespace(workers=2))
+    return cli, cfg, StateStore(cfg.state_db)
+
+
+def test_download_folder_verifies_and_never_overwrites(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    objs = {"p/a/x.gz": b"hello", "p/a/y.gz": b"", "p/b/z.gz": b"zzz"}
+    cli, cfg, st = _download_env(tmp_path, monkeypatch, objs)
+    st.close()
+    out = tmp_path / "out"
+    args = SimpleNamespace(download=["a/"], to=str(out), overwrite=False)
+    assert cli._download(cfg, args) == 0
+    assert (out / "a" / "x.gz").read_bytes() == b"hello" and (out / "a" / "y.gz").read_bytes() == b""
+    assert not (out / "b").exists() and not list(out.rglob("*.part"))
+    (out / "a" / "x.gz").write_bytes(b"mine")
+    assert cli._download(cfg, args) == 0  # existing files are skipped, not replaced
+    assert (out / "a" / "x.gz").read_bytes() == b"mine"
+
+
+def test_download_sha_mismatch_with_checkpoint_removes_partial(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    objs = {"p/a/x.gz": b"hello"}
+    cli, cfg, st = _download_env(tmp_path, monkeypatch, objs)
+    st.upsert_discovered([BlobInfo("a/x.gz", 5, None, "t", "e", "BlockBlob", {}, None, {})], lambda n: "p/" + n)
+    st.update("a/x.gz", status="copied", verification="verified", sha256_source="0" * 64)
+    st.close()
+    out = tmp_path / "out"
+    args = SimpleNamespace(download=["a/x.gz"], to=str(out), overwrite=False)
+    assert cli._download(cfg, args) == 1
+    assert not (out / "a" / "x.gz").exists() and not list(out.rglob("*.part"))

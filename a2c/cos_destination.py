@@ -188,8 +188,9 @@ class CosDestination:
                               metadata=dict(r.get("Metadata") or {}))
         return self._call(_do, f"head {key}")
 
-    def sha256_of_object(self, key: str, size: int, on_retry=None) -> str:
-        """Stream the destination object back and hash it. Resumes with Range GETs on errors."""
+    def sha256_of_object(self, key: str, size: int, on_retry=None, sink=None) -> str:
+        """Stream the destination object back and hash it. Resumes with Range GETs on errors.
+        If sink is given, each chunk is passed to it exactly once, in order (used by downloads)."""
         h = hashlib.sha256()
         pos = 0
 
@@ -221,6 +222,8 @@ class CosDestination:
             if not chunk:
                 raise TransientError(f"Destination stream ended early at {pos}/{size} for {key}")
             h.update(chunk)
+            if sink is not None:
+                sink(chunk)
             pos += len(chunk)
         return h.hexdigest()
 

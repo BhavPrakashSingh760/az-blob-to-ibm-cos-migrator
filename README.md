@@ -34,6 +34,7 @@ python3 azure_to_ibm_cos.py --config config.yaml --execute        # 2. copy (res
 python3 azure_to_ibm_cos.py --config config.yaml --retry-failed   # 3. only if something failed
 python3 azure_to_ibm_cos.py --config config.yaml --verify-only    # 4. final integrity pass
 python3 azure_to_ibm_cos.py --config config.yaml --list-destination   # what is in the IBM bucket now
+python3 azure_to_ibm_cos.py --config config.yaml --download live/x/file.gz --to ./downloads   # fetch from IBM
 ```
 
 Do a pilot on one small folder first. See the [runbook](#running-a-migration-runbook).
@@ -345,11 +346,13 @@ python3 azure_to_ibm_cos.py --config config.yaml --dry-run \
 | `--retry-failed` | Retry only `failed`, `verify_failed` and `missing` blobs. |
 | `--verify-only` | Check destination objects against the source; uploads nothing. |
 | `--list-destination` | List the objects in the COS bucket (key, size, last modified, ETag). Read-only; needs no Azure login and does not touch the checkpoint. See [Listing the destination](#listing-the-destination). |
+| `--download NAME` | Download an object (blob name) or a folder (name ending in `/`) from COS. Repeatable. Read-only; verifies size and SHA-256. See [Downloading from IBM](#downloading-from-ibm). |
+| `--to DIR` | Local folder for `--download` (default `./downloads`). Blob paths are recreated under it. |
 | `--prefix FOLDER` | Limit to a folder (repeatable). Overrides `azure.prefixes`. With `--list-destination` it narrows the listing to that folder. |
 | `--workers N` | Override `transfer.workers`. |
 | `--overwrite` | Override `transfer.overwrite` to `true` for this run. |
 
-Exactly one of the five mode flags is required. Every mode except `--list-destination` starts with the same preflight: `az` installed, login
+Exactly one of the six mode flags is required. Every mode except `--list-destination` and `--download` starts with the same preflight: `az` installed, login
 active, subscription matches, container readable, COS credentials valid, bucket exists and is accessible.
 
 **Exit codes:** `0` everything selected is done; `1` some blobs are not done (failed, verification failure,
@@ -566,6 +569,30 @@ python3 azure_to_ibm_cos.py --config config.yaml --list-destination --prefix liv
   this tool uses for copying. The listing makes only `HeadBucket` and `ListObjectsV2` calls, which read-only roles
   allow, but this has not been tested with a read-only key here; if the preflight message mentions the Writer role,
   ignore that wording for this mode and check the key's role instead.
+
+### Downloading from IBM
+
+```bash
+# one file (name as shown by --list-destination, without cos.key_prefix)
+python3 azure_to_ibm_cos.py --config config.yaml --download historicalnew/wmio-prod-01-wmiodb01-temp/2026/10/20261017/<file>.sql.gz --to ./downloads
+# a whole folder (note the trailing slash); --download can be repeated
+python3 azure_to_ibm_cos.py --config config.yaml --download historicalnew/wmio-prod-01-wmiodb01-temp/2026/10/20261017/ --to ./downloads
+```
+
+* The object is streamed from COS to `<--to>/<blob path>`, so folders are recreated. A name ending in `/` downloads
+  everything under that folder; a name without it downloads exactly that one object.
+* Each file is written to `<name>.part` first and renamed only after it passes the checks, so you never see a
+  half-written file under the final name. A failed or interrupted download removes the `.part` file.
+* Checks: the byte count equals the object size, and the SHA-256 of the downloaded bytes equals the value recorded in
+  `state.db` when the blob was copied. If there is no recorded hash (for example the object was not copied by this
+  tool), only the size is checked and the output says so.
+* Never overwrites a local file unless you pass `--overwrite`; existing files are reported as skipped.
+* Paths that would escape the `--to` folder are refused.
+* Read-only for Azure and COS, and needs no `az login`. Network drops are retried and resumed with range requests.
+* Downloaded files are plain copies of sensitive backups on local disk. Put `--to` somewhere protected, and delete
+  them when done.
+* Without this tool you can also use any S3 client (for example the AWS CLI with `--endpoint-url` and HMAC keys), or
+  the IBM Cloud console for single files. This mode just reuses your config and secrets and checks integrity.
 
 ### Inspecting the checkpoint
 

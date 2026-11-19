@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import List, Optional
 
 from .azure_source import AzureSource
 from .config import load_config, normalize_prefixes
 from .cos_destination import CosDestination
 from .engine import MigrationEngine
-from .errors import ConfigError, MigrationError, PreflightError
+from .errors import ConfigError, IntegrityError, MigrationError, PreflightError
 from .logging_setup import register_secrets, setup_logging
 from .reports import build_summary, human, write_destination_listing, write_dry_run_reports, write_reports
 from .retry import Cancelled
-from .state import StateStore
+from .state import DONE_STATUSES, StateStore
 
 log = logging.getLogger("a2c")
 
@@ -37,6 +40,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     g.add_argument("--verify-only", action="store_true", help="Verify destination objects against source; upload nothing")
     g.add_argument("--list-destination", action="store_true",
                    help="List the objects in the IBM COS bucket (read-only; needs no Azure login or checkpoint)")
+    g.add_argument("--download", action="append", metavar="NAME",
+                   help="Download an object (blob name) or a folder (name ending in '/') from IBM COS to --to. "
+                        "Repeatable. Read-only; verifies size and SHA-256.")
+    p.add_argument("--to", default="./downloads", metavar="DIR",
+                   help="Local folder for --download (default ./downloads); blob paths are recreated under it")
     p.add_argument("--overwrite", action="store_true",
                    help="Allow replacing existing destination objects that differ (overrides config)")
     p.add_argument("--workers", type=int, help="Override transfer.workers")
@@ -77,6 +85,79 @@ def _print_summary(summary: dict) -> None:
     for k, v in rows:
         print(f"  {k:<34} {v}", file=sys.stderr)
     print("===========================================================", file=sys.stderr)
+
+
+def _download(cfg, args) -> int:
+    """Read-only: stream objects from COS to local files; verify size and SHA-256; never overwrite by default."""
+    out_root = Path(args.to).resolve()
+    stop = threading.Event()
+    _install_signal_handlers(stop)
+    state = StateStore(cfg.state_db)
+    try:
+        dest = CosDestination(cfg.cos, cfg.transfer, stop)
+        dest.check_bucket()
+        recorded = {r["dest_key"]: r for r in state.all_rows() if r["status"] in DONE_STATUSES}
+        jobs, seen = [], set()
+        for name in args.download:
+            name = name.lstrip("/")
+            objs = dest.list_objects([name])
+            if not name.endswith("/"):  # exact object, not a prefix match
+                objs = [o for o in objs if o["key"] == f"{cfg.cos.key_prefix}{name}"]
+            if not objs:
+                print(f"Not found in bucket: {name}", file=sys.stderr)
+            jobs += [o for o in objs if o["key"] not in seen and not seen.add(o["key"])]
+    except PreflightError as exc:
+        print(f"\nPREFLIGHT FAILED: {exc}", file=sys.stderr)
+        state.close()
+        return EXIT_PREFLIGHT
+    except Cancelled:
+        state.close()
+        return EXIT_INTERRUPTED
+
+    def one(o) -> str:
+        rel = o["key"][len(cfg.cos.key_prefix):]
+        target = (out_root / rel).resolve()
+        if out_root not in target.parents:
+            return "REFUSED (path escapes the download folder)"
+        if target.exists() and not args.overwrite:
+            return "skipped (local file exists; use --overwrite to replace)"
+        part = target.with_name(target.name + ".part")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(part, "wb") as fh:
+                sha = dest.sha256_of_object(o["key"], o["size"], sink=fh.write)
+            if part.stat().st_size != o["size"]:
+                raise IntegrityError(f"local size {part.stat().st_size} != object size {o['size']}")
+            rec = recorded.get(o["key"])
+            expected = rec["sha256_source"] if rec else None
+            if expected and expected != sha:
+                raise IntegrityError("SHA-256 differs from the value recorded at copy time")
+            os.replace(part, target)
+            return "ok, SHA-256 matches the checkpoint" if expected else "ok, size checked (no recorded hash)"
+        except BaseException as exc:  # noqa: BLE001 - always remove the partial file
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            if not isinstance(exc, Exception):
+                raise
+            return f"FAILED: {type(exc).__name__}: {exc}"
+
+    results = []
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, cfg.transfer.workers)) as pool:
+            for o, res in zip(jobs, pool.map(one, jobs)):
+                results.append(res)
+                print(f"  {o['size']:>14,}  {res:<45} {o['key']}", file=sys.stderr)
+    except Cancelled:
+        print("Interrupted; partial files were removed.", file=sys.stderr)
+        return EXIT_INTERRUPTED
+    finally:
+        state.close()
+    failed = sum(r.startswith(("FAILED", "REFUSED")) for r in results)
+    print(f"\nDownloaded {sum(r.startswith('ok') for r in results)} of {len(jobs)} object(s) to {out_root}; "
+          f"{failed} failed", file=sys.stderr)
+    return EXIT_OK if failed == 0 and jobs else EXIT_INCOMPLETE
 
 
 def _list_destination(cfg, args) -> int:
@@ -126,6 +207,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     log_path = setup_logging(cfg.output.directory, cfg.output.log_level)
     if args.list_destination:
         return _list_destination(cfg, args)
+    if args.download:
+        return _download(cfg, args)
     mode = ("dry-run" if args.dry_run else "execute" if args.execute
             else "retry-failed" if args.retry_failed else "verify-only")
     log.info("Starting mode=%s overwrite=%s workers=%d folders=%s log=%s", mode, cfg.transfer.overwrite,
