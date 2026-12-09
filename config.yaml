@@ -2,15 +2,16 @@
 
 azure:
   subscription_id: "b4a548db-55e3-40bb-b7c7-381892cfd8a8"
-  resource_group: "rg-wmio-prod-01"
-  storage_account: "wmioprod01ltr"
+  resource_group: "rg-wmio-prod-03"
+  storage_account: "wmioprod03ltr"
   container: "mysql-ltr"
   # Folders to copy (relative to the container root). Empty / omitted = the WHOLE container.
   #   "live/wmio-prod-01-wmiodb01/2026/10"   -> folder: everything under live/wmio-prod-01-wmiodb01/2026/10/
   #   "historical/x_bic_*"                   -> trailing * = raw name prefix (partial names / single files)
   # Can be overridden per run:  --prefix live/foo --prefix historical/bar
   prefixes:
-    - "historicalnew/wmio-prod-01-wmiodb01-temp/2026/10/20261016"
+    - "historical/wmio-prod-03-wmiodb01-temp/2026/10/20261018"
+    
   # azure_ad            = az-login identity via AzureCliCredential (needs 'Storage Blob Data Reader' role)
   # account_key_via_cli = fetch the account key at runtime with `az` (in memory only, never stored/logged)
   auth_mode: "account_key_via_cli"   # your identity currently lacks the data role; switch to azure_ad once granted
@@ -31,8 +32,8 @@ cos:
   # auth_endpoint: https://iam.cloud.ibm.com/identity/token
 
 transfer:
-  workers: 4                 # blobs copied in parallel
-  part_size_mb: 16           # multipart part size (>=5). Blobs <= this use a single PutObject
+  workers: 8               # blobs copied in parallel
+  part_size_mb: 100           # multipart part size (>=5). Blobs <= this use a single PutObject
   part_concurrency: 2        # parallel parts per large blob
   max_retries: 5             # per request, exponential backoff with jitter
   backoff_base_seconds: 1.0
