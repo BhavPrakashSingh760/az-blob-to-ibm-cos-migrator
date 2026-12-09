@@ -28,7 +28,15 @@ preserving names/paths, bytes, content type and metadata.
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
-# put the IBM API key / instance CRN in .secrets/ (see "Secrets"), edit config.yaml, then:
+az login && az account set --subscription <subscription_id from config.yaml>
+
+# IBM secrets (see "Secrets"): values come from the COS service credential JSON
+mkdir -p .secrets && chmod 700 .secrets
+printf '%s' '<"apikey" value>'               > .secrets/cos_api_key
+printf '%s' '<"resource_instance_id" value>' > .secrets/cos_instance_id
+chmod 600 .secrets/*
+
+# edit config.yaml (azure.*, cos.endpoint_url, cos.bucket, prefixes), then:
 python3 azure_to_ibm_cos.py --config config.yaml --dry-run        # 1. look, upload nothing
 python3 azure_to_ibm_cos.py --config config.yaml --execute        # 2. copy (resumable)
 python3 azure_to_ibm_cos.py --config config.yaml --retry-failed   # 3. only if something failed
@@ -310,12 +318,46 @@ Resolved in this order; a literal `api_key:` in the YAML is refused.
 2. The files named by `api_key_file` / `service_instance_id_file` (each holds only the value; `chmod 600`;
    `.secrets/` is in `.gitignore`).
 
-```bash
-mkdir -p .secrets && chmod 700 .secrets
-printf '%s' '<apikey from the service credential>'       > .secrets/cos_api_key
-printf '%s' '<resource_instance_id from the credential>' > .secrets/cos_instance_id
-chmod 600 .secrets/*
-```
+**Step by step**
+
+1. **Get a service credential.** In the IBM Cloud console open the COS instance > **Service credentials** and
+   create (or open) a credential with the **Writer** role. It is a JSON document.
+2. **Map two fields.** Only these are used:
+
+   | JSON field | Goes into | Notes |
+   |---|---|---|
+   | `apikey` | `.secrets/cos_api_key` | The IAM API key. |
+   | `resource_instance_id` | `.secrets/cos_instance_id` | The full CRN, ending in `::`. |
+
+   Everything else is ignored, including `cos_hmac_keys` (see [IAM vs HMAC](#iam-vs-hmac)), `iam_apikey_id`,
+   `iam_serviceid_crn` and `endpoints`.
+3. **Write the files.** Only the value, with no quotes (surrounding whitespace and a trailing newline are stripped):
+   ```bash
+   mkdir -p .secrets && chmod 700 .secrets
+   printf '%s' '<apikey from the service credential>'       > .secrets/cos_api_key
+   printf '%s' '<resource_instance_id from the credential>' > .secrets/cos_instance_id
+   chmod 600 .secrets/*
+   ```
+4. **Check the paths in `config.yaml`** (these are the defaults, so normally no change is needed):
+   ```yaml
+   cos:
+     api_key_file: ./.secrets/cos_api_key
+     service_instance_id_file: ./.secrets/cos_instance_id
+   ```
+5. **Or use environment variables instead of files** (they win if both are set):
+   ```bash
+   export IBM_COS_API_KEY='<apikey>'
+   export IBM_COS_SERVICE_INSTANCE_ID='<resource_instance_id>'
+   ```
+6. **Check them.** `--list-destination` needs only these secrets and no Azure login, so it is a quick test:
+   ```bash
+   python3 azure_to_ibm_cos.py --config config.yaml --list-destination
+   ```
+   `Configuration error: Secret 'cos.api_key' not found` means a file is missing or the path is wrong; HTTP 403
+   means a wrong key or instance ID, or a key without the Writer role.
+
+Never put the key in `config.yaml` or commit `.secrets/`. To replace a key later, see
+[Common situations](#common-situations).
 
 ### Copy only some folders
 
