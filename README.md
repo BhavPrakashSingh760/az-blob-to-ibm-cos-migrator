@@ -370,19 +370,23 @@ missing or still pending); `2` configuration error; `3` preflight failed; `130` 
    the throughput from the log (see [Tuning](#tuning)).
 2. **Dry run for the real selection.** Review blob count, total size and `dry_run.csv` (all `would_upload` on a
    fresh bucket).
-3. **Execute** in a session that survives disconnects:
+3. **Execute** in a session that survives disconnects. Closing the terminal sends SIGHUP, which the tool does not
+   handle, so a plain foreground run is killed (the work is resumable, but in-flight uploads are lost):
    ```bash
-   nohup python3 azure_to_ibm_cos.py --config config.yaml --execute > run.out 2>&1 &
-   # or: tmux new -s migrate
+   source .venv/bin/activate
+   setsid nohup python3 azure_to_ibm_cos.py --config config.yaml --execute > run.out 2>&1 &
+   echo $! > run.pid
+   # or: tmux new -s migrate   (detach Ctrl+B then D, re-attach: tmux attach -t migrate)
    ```
-   Do not run two instances against the same `output.directory`.
+   Be logged in (`az login`) before launching in the background. In WSL the job also stops if the distro shuts
+   down (`wsl --shutdown`, Windows restart). Do not run two instances against the same `output.directory`.
 4. **Watch progress:**
    ```bash
    tail -f run.out                                              # "Progress: n/N blobs processed"
    grep -c '"msg": "blob copied:' migration_output/migration.log.jsonl
    grep -E 'retry [0-9]+/' migration_output/migration.log.jsonl | tail     # transient errors being retried
    ```
-5. **Stop** with Ctrl+C (foreground) or `kill -TERM <pid>`; wait for the summary. Re-run `--execute` to resume.
+5. **Stop** with Ctrl+C (foreground) or `kill -TERM $(cat run.pid)`; wait for the summary. Re-run `--execute` to resume.
 6. **Fix failures:** open `failed_blobs.csv`, read the `error` column ([troubleshooting](#recovery-and-troubleshooting)),
    fix the cause, then `--retry-failed`.
 7. **Final check:** `--verify-only`, then read `summary.csv`: every selected blob should be `copied` or `skipped`
@@ -603,6 +607,38 @@ sqlite3 migration_output/state.db \
 python3 -c "import sqlite3;print(sqlite3.connect('migration_output/state.db').execute('select status,count(*) from blobs group by status').fetchall())"
 ```
 
+### Tracing what has been uploaded
+
+These work while `--execute` is running. `state.db` only reflects blobs that have finished; an in-flight blob
+shows as `in_progress`. Use `.schema blobs` in `sqlite3` to see all column names.
+
+| Where | Command | Shows |
+|---|---|---|
+| Checkpoint | the `sqlite3` query above | Counts and GiB per status. `copied` = uploaded and SHA-256 verified; `skipped` = already in the bucket with identical content. |
+| Log, live | `tail -f migration_output/migration.log.jsonl` (or `tail -f run.out` if started with `nohup`) | Per-blob events and `Progress: n/N blobs processed`. |
+| Log, finished blobs | `grep -c '"msg": "blob copied:' migration_output/migration.log.jsonl` and `grep '"msg": "blob copied:' migration_output/migration.log.jsonl \| tail -5` | How many finished, and the latest ones. |
+| Log, retries | `grep -E 'retry [0-9]+/' migration_output/migration.log.jsonl \| tail` | Transient errors being retried. |
+| Bucket | `python3 azure_to_ibm_cos.py --config config.yaml --list-destination --prefix <folder>` | What is really in COS (first 50 objects, total count and size; full list in `destination_objects.csv`). Read-only, needs no Azure login. The IBM Cloud console (bucket > Objects) shows the same. |
+| Reports | `summary.csv`, `blobs.csv`, `failed_blobs.csv` in `migration_output/` | Written after a run or Ctrl+C: totals and completion %, one row per blob (status, sizes, both SHA-256 values, error), and what needs `--retry-failed`. |
+| Integrity | `--verify-only` | Re-reads every selected object from COS and compares its SHA-256 with the recorded one. Do not run it while `--execute` is running on the same `output.directory`. |
+
+### Stopping and re-running
+
+Stopping and re-running is supported; the copy is resumable.
+
+* **Stop cleanly:** press Ctrl+C **once** (foreground) or `kill -TERM $(cat run.pid)` (background) and wait. The
+  tool stops new work, aborts in-flight multipart uploads, leaves those blobs `pending`, writes the reports and
+  exits with code 130.
+* **Do not** press Ctrl+C a second time, use `kill -9`, or close the terminal of a foreground run. Those exit
+  uncleanly (state stays safe, but in-flight uploads are lost and stale multipart uploads are only aborted on the
+  next run).
+* **Cost of stopping:** the resume unit is the blob, so a blob that was mid-upload restarts from zero. On a slow
+  link, stop right after a `blob copied:` log line if you can. Blobs already `copied` are never re-uploaded.
+* **Re-run:** `python3 azure_to_ibm_cos.py --config config.yaml --execute`. Keep the same config and
+  `output.directory` (changing the bucket or `key_prefix` re-queues everything). Change settings such as `workers`,
+  `part_size_mb` or `prefixes` before the re-run; a running process keeps the old values, including the old IBM
+  API key.
+
 ## Recovery and troubleshooting
 
 ### Common situations
@@ -611,6 +647,8 @@ python3 -c "import sqlite3;print(sqlite3.connect('migration_output/state.db').ex
 |---|---|
 | Machine rebooted, SSH dropped, process killed | Re-run `--execute`. Unfinished blobs restart; verified ones are skipped. Stale multipart uploads are aborted automatically. |
 | `state.db` deleted | Safe. Everything is re-evaluated; objects already at the destination are hash-compared and `skipped` if identical, at the cost of re-reading those source blobs. |
+| Reset the checkpoint | There is no reset flag. Stop any running instance, then `rm -f migration_output/state.db migration_output/state.db-wal migration_output/state.db-shm`. To retry only failures without a reset, use `--retry-failed`. |
+| IBM API key replaced or rotated | Overwrite `.secrets/cos_api_key` (`printf '%s' '<new apikey>' > .secrets/cos_api_key`; `chmod 600`) and unset `IBM_COS_API_KEY` if exported, since the environment variable wins. Keep `.secrets/cos_instance_id` if the instance CRN is unchanged. Restart any running migration. |
 | A destination object was deleted by someone | Re-run `--execute`; the done-blob `HEAD` check re-queues it. |
 | Changed `key_prefix` or bucket | Affected blobs are re-queued and copied to the new location. Prefer a separate `output.directory` per destination. |
 | You want to replace differing destination objects | Run with `--overwrite` (or `overwrite: true`), ideally with a narrow `--prefix`. |
@@ -621,7 +659,7 @@ python3 -c "import sqlite3;print(sqlite3.connect('migration_output/state.db').ex
 |---|---|
 | `Azure CLI ('az') not found` / `az account show failed` | Install Azure CLI or run `az login`. |
 | `Active subscription is X, expected Y` | `az account set --subscription <id>`. The tool will not switch it for you. |
-| `Access denied to source container` | Your identity lacks **Storage Blob Data Reader**, or set `azure.auth_mode: account_key_via_cli`. |
+| `Access denied to source container` | HTTP 401/403 from Azure. With `azure_ad`: your identity lacks **Storage Blob Data Reader**, or switch to `azure.auth_mode: account_key_via_cli`. If you are already on `account_key_via_cli`, the usual causes are the storage account firewall (`networkRuleSet.defaultAction` is `Deny` and your public IP is not allowed: `az storage account network-rule add ...`) or shared-key access disabled (`allowSharedKeyAccess` is `false`, so use `azure_ad` with the role). |
 | `Container '...' not found` | Check `azure.container`. |
 | `Destination bucket '...' does not exist ... check bucket name and endpoint region` | Wrong bucket name or wrong region endpoint. Match the endpoint to the bucket's location. |
 | `IBM COS rejected the credentials or the bucket is not accessible (HTTP 403 ...)` | Wrong API key or instance ID, or the key lacks the Writer role on this bucket. |

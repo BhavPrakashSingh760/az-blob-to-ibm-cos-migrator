@@ -1,0 +1,14 @@
+nohup python3 -u azure_to_ibm_cos.py \
+  --config config.yaml \
+  --execute \
+  > azure_to_ibm_cos.log 2>&1 &
+
+echo $! > azure_to_ibm_cos.pid
+
+Check execution:
+
+ps -fp "$(cat azure_to_ibm_cos.pid)"
+tail -f azure_to_ibm_cos.log
+
+
+kill "$(cat azure_to_ibm_cos.pid)"

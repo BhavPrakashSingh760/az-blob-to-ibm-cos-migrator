@@ -10,7 +10,7 @@ azure:
   #   "historical/x_bic_*"                   -> trailing * = raw name prefix (partial names / single files)
   # Can be overridden per run:  --prefix live/foo --prefix historical/bar
   prefixes:
-    - "historicalnew/wmio-prod-01-wmiodb01-temp/2026/10/20261017"
+    - "historicalnew/wmio-prod-01-wmiodb01-temp/2026/10/20261016"
   # azure_ad            = az-login identity via AzureCliCredential (needs 'Storage Blob Data Reader' role)
   # account_key_via_cli = fetch the account key at runtime with `az` (in memory only, never stored/logged)
   auth_mode: "account_key_via_cli"   # your identity currently lacks the data role; switch to azure_ad once granted
