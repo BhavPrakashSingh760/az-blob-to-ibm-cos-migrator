@@ -753,3 +753,7 @@ automated tests.** That is why the pilot in the runbook comes first.
 * Each Azure download is a single sequential stream per blob; scaling comes from `workers`, not from splitting
   one blob across several Azure connections.
 * One instance per `output.directory`; concurrent instances on the same checkpoint are not supported.
+
+## Verify :
+aws --endpoint-url https://s3.us-south.cloud-object-storage.appdomain.cloud \
+  --profile ibm-cos s3 ls s3://case-2026-09-09-4197/historicalnew/ --recursive --human-readable

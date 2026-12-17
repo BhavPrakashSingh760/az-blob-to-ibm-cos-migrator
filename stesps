@@ -12,3 +12,8 @@ tail -f azure_to_ibm_cos.log
 
 
 kill "$(cat azure_to_ibm_cos.pid)"
+
+
+aws --endpoint-url https://s3.us-south.cloud-object-storage.appdomain.cloud \
+  --profile ibm-cos s3 ls s3://case-2026-09-09-4197/historicalnew/ --recursive --human-readable
+
