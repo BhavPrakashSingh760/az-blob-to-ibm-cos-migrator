@@ -36,81 +36,131 @@ Get the HMAC keys from the COS service credentials (created with the **Include H
 
 ### 2.1 Install MongoDB Shell and Database Tools (Ubuntu / Debian) and aws CLI
 
-```bash
+```
 #!/bin/bash
-set -e
+set -Eeuo pipefail
 
-# Install dependencies
-sudo apt-get update
-sudo apt-get install -y curl gnupg
+# Support both root and non-root execution
+if [[ "$EUID" -eq 0 ]]; then
+    SUDO=""
+else
+    SUDO="sudo"
+fi
 
-# Download and install MongoDB 8.0 GPG key
+echo "======================================"
+echo " Installing MongoDB Tools and AWS CLI"
+echo "======================================"
+
+# Dependencies
+$SUDO apt-get update
+$SUDO apt-get install -y curl gnupg unzip ca-certificates
+
+# MongoDB GPG key
+echo "Installing MongoDB GPG key..."
+
 curl -fsSL https://pgp.mongodb.com/server-8.0.asc | \
-  sudo gpg --dearmor --yes -o /usr/share/keyrings/mongodb-server-8.0.gpg
+    $SUDO gpg --dearmor --yes \
+    -o /usr/share/keyrings/mongodb-server-8.0.gpg
 
-# Fix keyring permissions
-sudo chmod 644 /usr/share/keyrings/mongodb-server-8.0.gpg
+$SUDO chmod 644 /usr/share/keyrings/mongodb-server-8.0.gpg
 
-# Add MongoDB repository for Ubuntu 24.04 (Noble)
+# MongoDB repository
 echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] https://repo.mongodb.org/apt/ubuntu noble/mongodb-org/8.0 multiverse" | \
-  sudo tee /etc/apt/sources.list.d/mongodb-org-8.0.list
+    $SUDO tee /etc/apt/sources.list.d/mongodb-org-8.0.list > /dev/null
 
-# Update package indexes
-sudo apt-get update
+# Install MongoDB tools
+$SUDO apt-get update
 
-# Install MongoDB Shell and Database Tools
-sudo apt-get install -y mongodb-mongosh mongodb-database-tools
+$SUDO apt-get install -y \
+    mongodb-mongosh \
+    mongodb-database-tools
 
-# Verify installations
-mongosh --version
-mongodump --version
+# Install AWS CLI v2
+echo "Installing AWS CLI v2..."
 
-# Install aws cli dependencies
-apt-get update
-apt-get install -y curl unzip
+ARCH=$(uname -m)
 
-# Download AWS CLI v2
-curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+case "$ARCH" in
+    x86_64)
+        AWS_ARCH="x86_64"
+        ;;
+    aarch64)
+        AWS_ARCH="aarch64"
+        ;;
+    *)
+        echo "Unsupported architecture: $ARCH"
+        exit 1
+        ;;
+esac
 
-# Extract installer
-unzip -q /tmp/awscliv2.zip -d /tmp
+curl -fsSL \
+    "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_ARCH}.zip" \
+    -o /tmp/awscliv2.zip
 
-# Install AWS CLI
-/tmp/aws/install --update
+unzip -qo /tmp/awscliv2.zip -d /tmp
 
-# Cleanup
+$SUDO /tmp/aws/install --update
+
 rm -rf /tmp/aws /tmp/awscliv2.zip
 
-# Verify installation
-aws --version
-```
+# Verify
+echo ""
+echo "======================================"
+echo " Installation Verification"
+echo "======================================"
 
-### 2.2 Install AWS CLI and `flock`
-
-The AWS CLI is used as the S3 client. `flock` (package `util-linux`) is used by `mongo-backup.sh` to prevent two runs at once. It is preinstalled on Ubuntu.
-
-```bash
+mongosh --version
+mongodump --version
 aws --version
 flock --version
+
+echo ""
+echo "All required tools installed successfully."
+
 ```
 
 ### 2.3 Configure the AWS CLI profile for IBM COS
 
-`~/.aws/credentials`:
-```ini
-[ibm-cos]
-aws_access_key_id = <COS_ACCESS_KEY_ID>
-aws_secret_access_key = <COS_SECRET_ACCESS_KEY>
-```
-
-`~/.aws/config`:
-```ini
-[profile ibm-cos]
-region = us-south
-```
+1. Create the `.aws` directory and an empty credentials file with restricted permissions:
 
 ```bash
-chmod 600 ~/.aws/credentials
+mkdir -p /root/.aws
+touch /root/.aws/credentials
+chmod 700 /root/.aws
+chmod 600 /root/.aws/credentials
+```
+
+2. Edit the credentials file and add the IBM COS HMAC keys:
+
+```bash
+vi /root/.aws/credentials
+```
+
+```ini
+[ibm-cos]
+aws_access_key_id = YOUR_IBM_COS_HMAC_ACCESS_KEY
+aws_secret_access_key = YOUR_IBM_COS_HMAC_SECRET_KEY
+```
+
+3. Create the config file:
+
+```bash
+cat > /root/.aws/config <<'EOF'
+[profile ibm-cos]
+region = us-south
+output = json
+EOF
+
+chmod 600 /root/.aws/config
+```
+
+4. Verify the profile and COS access:
+
+```bash
+aws configure list --profile ibm-cos
+
+aws --endpoint-url https://s3.us-south.cloud-object-storage.appdomain.cloud \
+    --profile ibm-cos s3 ls
 ```
 
 ### 2.4 Create a MongoDB backup user in Atlas (required)
